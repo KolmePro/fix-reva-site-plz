@@ -1,4 +1,5 @@
 const PIN_API_TIMEOUT = 30000;
+const PIN_EXTENSION_VERSION = globalThis.chrome?.runtime?.getManifest?.()?.version ?? 'неизвестна';
 const PIN_API_RETRY_DELAY = 3000;
 const PIN_API_PACE_STEP = 100;
 const PIN_API_STABLE_PIN_COUNT = 50;
@@ -263,6 +264,7 @@ function renderPinAPI(run, message, finished = false, phase = 'working') {
     run.dialog.querySelector('[data-pin-api-status-title]').textContent = titles[state];
     run.dialog.querySelector('[data-pin-api-status]').textContent = message;
     const remaining = run.remainingPins.length;
+    run.dialog.querySelector('[data-pin-api-diagnostics]').hidden = !finished;
     run.dialog.querySelector('[data-pin-api-remaining]').hidden = !finished || !remaining;
     if (finished && remaining) {
         run.dialog.querySelector('[data-pin-api-remaining-note]').textContent =
@@ -275,33 +277,44 @@ function disposePinAPIReport(run) {
     if (!run || run.disposed) return;
     run.disposed = true;
     run.remainingPins.length = 0;
-    const textarea = run.dialog?.querySelector('[data-pin-api-remaining-text]');
-    if (textarea) textarea.value = '';
+    run.diagnostics.events.length = 0;
+    run.dialog?.querySelectorAll('textarea').forEach(textarea => { textarea.value = ''; });
     run.dialog?.remove();
     if (pinApiReport === run) pinApiReport = null;
 }
 
-async function copyRemainingPinCodes(run) {
+async function copyPinAPIReport(run, diagnostics) {
+    const section = run.dialog.querySelector(diagnostics ? '[data-pin-api-diagnostics]' : '[data-pin-api-remaining]');
     const canCopy = () => pinApiRun !== run && pinApiReport === run && !run.disposed
-        && run.dialog?.isConnected && run.dialog.open && run.remainingPins.length > 0;
+        && run.dialog.isConnected && run.dialog.open && !section.hidden;
     if (!canCopy()) return;
-    const button = run.dialog.querySelector('[data-pin-api-copy]');
-    if (button.disabled) return;
-    button.disabled = true;
-    const status = run.dialog.querySelector('[data-pin-api-copy-status]');
+    if (section.querySelector('button').disabled) return;
+    // Both actions write to the same clipboard. Keep only the latest copy feedback.
+    const buttons = run.dialog.querySelectorAll('.pin-copy-section button');
+    buttons.forEach(button => { button.disabled = true; });
+    run.dialog.querySelectorAll('.pin-copy-section [role="status"]').forEach(status => { status.textContent = ''; });
+    run.dialog.querySelectorAll('.pin-copy-section textarea').forEach(textarea => {
+        textarea.hidden = true;
+        textarea.value = '';
+    });
+    const status = section.querySelector('[role="status"]');
+    const textarea = section.querySelector('textarea');
+    const getText = () => diagnostics ? formatPinAPIDiagnostics(run) : run.remainingPins.join('\n');
     try {
-        await navigator.clipboard.writeText(run.remainingPins.join('\n'));
-        if (canCopy()) status.textContent = 'Оставшиеся ПИН-коды скопированы. После обновления страницы вставьте их в окно массовой активации.';
+        await navigator.clipboard.writeText(getText());
+        if (!canCopy()) return;
+        status.textContent = diagnostics ? 'Диагностика скопирована. Вставьте её в сообщение для разбора.'
+            : 'Оставшиеся ПИН-коды скопированы. После обновления страницы вставьте их в окно массовой активации.';
     } catch {
         if (!canCopy()) return;
-        const textarea = run.dialog.querySelector('[data-pin-api-remaining-text]');
-        textarea.value = run.remainingPins.join('\n');
+        textarea.value = getText();
         textarea.hidden = false;
         textarea.focus();
         textarea.select();
-        status.textContent = 'Браузер не разрешил копирование. Коды выделены в поле — нажмите Ctrl+C.';
+        status.textContent = diagnostics ? 'Текст диагностики выделен. Нажмите Ctrl+C для копирования.'
+            : 'Браузер не разрешил копирование. Коды выделены в поле — нажмите Ctrl+C.';
     } finally {
-        if (canCopy()) button.disabled = false;
+        if (canCopy()) buttons.forEach(button => { button.disabled = false; });
     }
 }
 
@@ -339,12 +352,12 @@ function createPinAPIProgress(run) {
             #violet-pin-api-progress [data-pin-api-status] { margin: 8px 0 0; padding: 0; color: #ded3e5; font: 14px/1.6 HelveticaLight, Arial, sans-serif; }
             #violet-pin-api-progress[data-pin-api-state="waiting"] [data-pin-api-status-title], #violet-pin-api-progress[data-pin-api-state="attention"] [data-pin-api-status-title] { color: #f3ce8c; }
             #violet-pin-api-progress[data-pin-api-state="done"] [data-pin-api-status-title] { color: #e1c1f4; }
-            #violet-pin-api-progress [data-pin-api-remaining] { margin-top: 22px; }
-            #violet-pin-api-progress [data-pin-api-remaining-note], #violet-pin-api-progress [data-pin-api-copy-status] { margin: 0 0 12px; padding: 0; color: #ded3e5; font: 14px/1.6 HelveticaLight, Arial, sans-serif; overflow-wrap: anywhere; }
-            #violet-pin-api-progress [data-pin-api-copy-status]:empty { display: none; }
-            #violet-pin-api-progress [data-pin-api-copy-status] { margin: 12px 0 0; }
-            #violet-pin-api-progress [data-pin-api-copy] { width: 100%; }
-            #violet-pin-api-progress [data-pin-api-remaining-text] { display: block; width: 100%; height: 120px; margin: 12px 0 0; padding: 10px; resize: vertical; border: 1px solid #60446f; border-radius: 0; background: #100a14; color: #fff; font: 14px/1.5 monospace; }
+            #violet-pin-api-progress .pin-copy-section { margin-top: 22px; }
+            #violet-pin-api-progress .pin-copy-section p { margin: 0 0 12px; padding: 0; color: #ded3e5; font: 14px/1.6 HelveticaLight, Arial, sans-serif; overflow-wrap: anywhere; }
+            #violet-pin-api-progress .pin-copy-section [role="status"]:empty { display: none; }
+            #violet-pin-api-progress .pin-copy-section [role="status"] { margin: 12px 0 0; }
+            #violet-pin-api-progress .pin-copy-section button { width: 100%; min-width: 0; overflow-wrap: anywhere; }
+            #violet-pin-api-progress .pin-copy-section textarea { display: block; width: 100%; height: 120px; margin: 12px 0 0; padding: 10px; resize: vertical; border: 1px solid #60446f; border-radius: 0; background: #100a14; color: #fff; font: 14px/1.5 monospace; }
             #violet-pin-api-progress [data-pin-api-actions] { display: flex; flex: none; justify-content: flex-end; padding: 16px 28px; border-top: 1px solid #60446f; background: #2b1834; }
             #violet-pin-api-progress button { min-width: 160px; min-height: 46px; margin: 0; padding: 11px 30px; border: 2px solid #c2a6d2; border-radius: 2px; background: #71358b; color: #fff; font: 16px/1.2 HelveticaLight, Arial, sans-serif; text-transform: uppercase; text-align: center; cursor: pointer; }
             #violet-pin-api-progress button:hover:not(:disabled) { background: #5d2c73; border-color: #fff; }
@@ -382,11 +395,17 @@ function createPinAPIProgress(run) {
             <strong data-pin-api-status-title></strong>
             <p data-pin-api-status></p>
         </div>
-        <div data-pin-api-remaining hidden>
+        <div class="pin-copy-section" data-pin-api-remaining hidden>
             <p data-pin-api-remaining-note></p>
             <button type="button" data-pin-api-copy>Скопировать оставшиеся ПИН-коды</button>
             <textarea data-pin-api-remaining-text aria-label="Оставшиеся ПИН-коды" readonly spellcheck="false" hidden></textarea>
             <p data-pin-api-copy-status role="status" aria-live="polite"></p>
+        </div>
+        <div class="pin-copy-section" data-pin-api-diagnostics hidden>
+            <p id="violet-pin-api-diagnostics-note">В диагностике только технические сведения о запуске, этапах и результатах запросов.</p>
+            <button type="button" data-pin-api-copy-diagnostics aria-describedby="violet-pin-api-diagnostics-note">Скопировать диагностику</button>
+            <textarea data-pin-api-diagnostics-text aria-label="Диагностика быстрой активации" readonly spellcheck="false" hidden></textarea>
+            <p data-pin-api-diagnostics-status role="status" aria-live="polite"></p>
         </div>
         </div>
         <div data-pin-api-actions>
@@ -398,7 +417,8 @@ function createPinAPIProgress(run) {
         if (pinApiRun === run) stopPinAPI(run);
         else disposePinAPIReport(run);
     });
-    dialog.querySelector('[data-pin-api-copy]').addEventListener('click', () => copyRemainingPinCodes(run));
+    dialog.querySelector('[data-pin-api-copy]').addEventListener('click', () => copyPinAPIReport(run, false));
+    dialog.querySelector('[data-pin-api-copy-diagnostics]').addEventListener('click', () => copyPinAPIReport(run, true));
     // A held Escape must only stop the run, not dismiss its just-finished report.
     let stoppingWithEscape = false;
     dialog.addEventListener('keydown', event => {
@@ -445,6 +465,44 @@ function createPinAPIProgress(run) {
     dialog.showModal();
     return dialog;
 }
+
+// The copyable report contains only extension-defined labels, counts and relative times.
+// Never include a request path (the items URL contains the PIN), body or server message.
+function recordPinAPIDiagnostic(run, detail) {
+    if (run.disposed) return;
+    const log = run.diagnostics;
+    if (log.events.length === 60) {
+        log.events.shift();
+        log.omitted++;
+    }
+    const elapsed = Math.round(performance.now() - log.startedAt);
+    log.events.push(`+${elapsed} мс | код №${run.index + 1} | ${log.stage} | ${detail}`);
+}
+
+function formatPinAPIDiagnostics(run) {
+    const log = run.diagnostics;
+    const elapsed = Math.round((log.finishedAt ?? performance.now()) - log.startedAt);
+    return [
+        `RevOnline • диагностика быстрой активации • версия ${PIN_EXTENSION_VERSION}`,
+        `Состояние: ${log.state}. Этап: ${log.stage}. Время: ${elapsed} мс.`,
+        `Всего: ${run.total}. Активировано: ${run.completed}. Пропущено: ${run.skipped}.`,
+        `Текущая активация без подтверждения: ${run.submitted ? 'да' : 'нет'}. Пропущено после неподтверждённой активации: ${run.unconfirmedSkipped}.`,
+        `Запросов: ${log.requests}. Повторных ожиданий: ${log.retries}. Интервал между запросами: ${run.requestDelay} мс.`,
+        `Более ранних событий пропущено: ${log.omitted}`,
+        ...log.events
+    ].join('\n');
+}
+
+function pinAPIResponseType(response) {
+    const type = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+    if (!type) return 'не указан';
+    if (type === 'application/json' || type.endsWith('+json')) return 'JSON';
+    if (type === 'text/html') return 'HTML';
+    return 'другой';
+}
+
+// Only fixed extension messages can be copied from these local form/contract checks.
+class PinAPIFormError extends Error {}
 
 function checkPinAPI(run) {
     if (run.cancelled || location.pathname !== run.path || pinApiRun !== run) {
@@ -496,6 +554,8 @@ async function waitPinAPIDelay(run, duration) {
 async function waitForPinAPIRetry(run, error) {
     checkPinAPI(run);
     const delay = Math.max(error.retryDelay || PIN_API_RETRY_DELAY, run.requestDelay);
+    run.diagnostics.retries++;
+    recordPinAPIDiagnostic(run, `пауза перед повтором ${delay} мс, интервал между запросами ${run.requestDelay} мс`);
     const reason = error.status === 429 ? 'Сервер попросил снизить темп.'
         : error.status === 503 ? 'Сервер временно занят.' : 'Сервер пока не отвечает.';
     const continuation = error.status === 503
@@ -535,40 +595,47 @@ function parsePinAPIForm(html, id) {
     const template = document.createElement('template');
     template.innerHTML = html;
     const forms = template.content.querySelectorAll(`form#${id}`);
-    if (forms.length !== 1) throw new Error('Сайт не вернул ожидаемую форму. Проверьте вход в аккаунт.');
+    if (forms.length !== 1) throw new PinAPIFormError('Сайт не вернул ожидаемую форму. Проверьте вход в аккаунт.');
     return forms[0];
 }
 
 function serializePinAPIForm(form, confirmation = false) {
-    if (!(form instanceof HTMLFormElement)) throw new Error('Форма активации недоступна. Обновите страницу.');
+    if (!(form instanceof HTMLFormElement)) throw new PinAPIFormError('Форма активации недоступна. Обновите страницу.');
     const action = new URL(form.getAttribute('action') || '/pin', location.origin);
-    if (action.origin !== location.origin) throw new Error('Сайт вернул неизвестный адрес формы.');
+    if (action.origin !== location.origin) throw new PinAPIFormError('Сайт вернул неизвестный адрес формы.');
     if (confirmation && [...form.querySelectorAll('input, select, textarea, .js-items-input')].some(control =>
         !control.matches(':disabled') && (control.matches('select, input[type="radio"], input[type="checkbox"], .js-items-input') ||
             (control.matches('textarea, input:not([type]), input[type="text"], input[type="number"]') && !control.readOnly)))) {
-        throw new Error('Этот ПИН-код требует выбора награды или заполнения полей. Используйте обычную активацию.');
+        throw new PinAPIFormError('Этот ПИН-код требует выбора награды или заполнения полей. Используйте обычную активацию.');
     }
     if ([...form.elements].some(control => control.name !== 'pin' && !control.matches(':disabled') && control.validity && !control.validity.valid)) {
-        throw new Error('В форме есть незаполненные поля. Используйте обычную активацию.');
+        throw new PinAPIFormError('В форме есть незаполненные поля. Используйте обычную активацию.');
     }
     if (confirmation && [...form.querySelectorAll('[type="submit"], .btn')].some(button =>
         button.disabled || button.classList.contains('disabled') || button.getAttribute('aria-disabled') === 'true')) {
-        throw new Error('Сайт пока не разрешает активацию этого ПИН-кода.');
+        throw new PinAPIFormError('Сайт пока не разрешает активацию этого ПИН-кода.');
     }
     const body = new URLSearchParams();
     for (const [name, value] of new FormData(form)) {
-        if (typeof value !== 'string') throw new Error('Форма содержит неподдерживаемое поле. Используйте обычную активацию.');
+        if (typeof value !== 'string') throw new PinAPIFormError('Форма содержит неподдерживаемое поле. Используйте обычную активацию.');
         body.append(name, value.replace(/\r?\n/g, '\r\n'));
     }
     return body;
 }
 
 async function requestPinAPI(run, path, body = null, html = false) {
+    const log = run.diagnostics;
+    log.stage = path === '/pin/_activate' ? 'POST _activate' : path === '/pin/_validate' ? 'POST _validate'
+        : path === '/pin/_index' ? 'GET _index' : 'GET _items';
     await pacePinAPIRequest(run);
     checkPinAPI(run);
     const controller = new AbortController();
     run.controller = controller;
     const timer = setTimeout(() => controller.abort(), PIN_API_TIMEOUT);
+    const startedAt = performance.now();
+    const requestNumber = ++log.requests;
+    let outcome = 'ошибка запроса';
+    let http = 'без HTTP-ответа';
     try {
         const headers = { Accept: html ? 'text/html' : 'application/json', 'X-Requested-With': 'XMLHttpRequest' };
         if (body !== null) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
@@ -581,9 +648,12 @@ async function requestPinAPI(run, path, body = null, html = false) {
             method: body === null ? 'GET' : 'POST', headers, body,
             credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store', signal: controller.signal
         });
+        http = `HTTP ${response.status}, тип: ${pinAPIResponseType(response)}`;
         if (!response.ok) {
-            const error = new Error([401, 403].includes(response.status)
-                ? 'Сайт не разрешил выполнить запрос. Проверьте вход в аккаунт и обновите страницу.'
+            outcome = 'ошибка HTTP';
+            const error = new Error(response.status === 401
+                ? 'Сайт требует входа в аккаунт (401). Проверьте, что вы авторизованы на RevOnline.'
+                : response.status === 403 ? 'Сайт отказал в доступе (403). Проверьте доступ к обычной активации на странице ПИН-кодов.'
                 : 'Сайт не смог обработать запрос. Попробуйте продолжить позже.');
             error.status = response.status;
             if (response.status === 503) {
@@ -593,23 +663,50 @@ async function requestPinAPI(run, path, body = null, html = false) {
                 // Each 503 starts a new interval, even when the current pace is retained.
                 run.processedAtLast503 = processed;
             }
-            error.retryDelay = pinAPIRetryDelay(response.headers.get('Retry-After'));
+            const retryAfter = response.headers.get('Retry-After');
+            error.retryDelay = pinAPIRetryDelay(retryAfter);
+            if (retryAfter !== null) http += ', получен Retry-After';
             // Release the error response before scheduling another request.
             await response.body?.cancel().catch(() => {});
             throw error;
         }
-        if (html) return await response.text();
+        if (html) {
+            const content = await response.text();
+            outcome = 'ответ прочитан';
+            return content;
+        }
         let result;
-        try { result = await response.json(); } catch { throw new Error('Сервер вернул непонятный ответ.'); }
-        if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Не удалось прочитать ответ сервера.');
+        try {
+            result = await response.json();
+        } catch (error) {
+            if (error instanceof TypeError) throw error;
+            outcome = 'некорректный JSON';
+            throw new Error('Сервер вернул непонятный ответ.');
+        }
+        if (!result || typeof result !== 'object' || Array.isArray(result)) {
+            outcome = 'неожиданная структура JSON';
+            throw new Error('Не удалось прочитать ответ сервера.');
+        }
+        if (result.status === 'error') outcome = 'ошибка приложения';
+        else if (path === '/pin/_activate') outcome = 'активация подтверждена';
+        else outcome = result.status === 'showitems' ? 'showitems' : 'неожиданный статус проверки';
         return result;
     } catch (error) {
-        if (controller.signal.aborted) throw new Error(run.stopping && !run.activating ? 'Активация остановлена.' : 'Истекло время ожидания ответа сервера.');
-        if (error instanceof TypeError) throw new Error('Ошибка соединения с сервером.');
+        if (controller.signal.aborted) {
+            const interrupted = run.cancelled || (run.stopping && !run.activating);
+            outcome = interrupted ? 'отменён' : 'тайм-аут';
+            throw new Error(interrupted ? 'Активация остановлена.' : 'Истекло время ожидания ответа сервера.');
+        }
+        if (error instanceof TypeError) {
+            outcome = 'ошибка сети';
+            throw new Error('Ошибка соединения с сервером.');
+        }
         throw error;
     } finally {
         clearTimeout(timer);
         run.lastRequestFinishedAt = performance.now();
+        const duration = Math.round(run.lastRequestFinishedAt - startedAt);
+        recordPinAPIDiagnostic(run, `запрос №${requestNumber}, ${http}, ${duration} мс, ${outcome}`);
         if (run.controller === controller) run.controller = null;
         if (path === '/pin/_activate') run.activating = false;
     }
@@ -619,7 +716,7 @@ function pinItemsPath(result) {
     const segments = ['type', 'pin', 'limit'].map(key => {
         const value = result[key];
         if (!['string', 'number'].includes(typeof value) || !String(value).trim() || ['.', '..'].includes(String(value))) {
-            throw new Error('Сайт не вернул данные подтверждения ПИН-кода.');
+            throw new PinAPIFormError('Сайт не вернул данные подтверждения ПИН-кода.');
         }
         return encodeURIComponent(String(value));
     });
@@ -630,7 +727,7 @@ async function readPinAPIValidationFields(run) {
     const html = await requestPinAPIWithRetry(run, '/pin/_index', null, true);
     checkPinAPI(run);
     const form = parsePinAPIForm(html, 'pin-form');
-    if (!form.querySelector('input[name="pin"]')) throw new Error('Сайт не вернул форму следующего ПИН-кода.');
+    if (!form.querySelector('input[name="pin"]')) throw new PinAPIFormError('Сайт не вернул форму следующего ПИН-кода.');
     return serializePinAPIForm(form);
 }
 
@@ -667,6 +764,7 @@ function isExpiredPinAPIError(response) {
 function skipPinAPI(run, hadUnconfirmedActivation, result = 'skipped') {
     // A used or expired rejection is not a confirmed success of our earlier request.
     if (hadUnconfirmedActivation) run.unconfirmedSkipped++;
+    recordPinAPIDiagnostic(run, result === 'expired' ? 'пропуск: просрочен' : 'пропуск: уже использован');
     run.submitted = false;
     return result;
 }
@@ -688,10 +786,10 @@ async function activatePinCodeAPI(run, pinCode, validationFields) {
         if (validation.status === 'error') {
             throw new Error(`Код №${run.index + 1} не прошёл проверку. ${pinAPIErrorText(validation) || 'Проверьте его обычным способом.'}`);
         }
-        if (validation.status !== 'showitems') throw new Error('Сайт не подтвердил проверку ПИН-кода.');
+        if (validation.status !== 'showitems') throw new PinAPIFormError('Сайт не подтвердил проверку ПИН-кода.');
         const itemsPath = pinItemsPath(validation);
         if (originalItemsPath !== null && itemsPath !== originalItemsPath) {
-            throw new Error('Данные ПИН-кода изменились после ошибки. Активация остановлена.');
+            throw new PinAPIFormError('Данные ПИН-кода изменились после ошибки. Активация остановлена.');
         }
         originalItemsPath = itemsPath;
         const confirmationHTML = await requestPinAPIWithRetry(run, itemsPath, null, true);
@@ -699,7 +797,7 @@ async function activatePinCodeAPI(run, pinCode, validationFields) {
         const confirmation = parsePinAPIForm(confirmationHTML, 'pin-items');
         const activationFields = serializePinAPIForm(confirmation, true);
         if (!activationFields.size || activationFields.getAll('pin').some(value => value !== String(validation.pin))) {
-            throw new Error('Данные формы не соответствуют проверенному ПИН-коду.');
+            throw new PinAPIFormError('Данные формы не соответствуют проверенному ПИН-коду.');
         }
         renderPinAPI(run, `Активируем код №${run.index + 1}…`);
         let activation;
@@ -731,6 +829,10 @@ async function processPinCodesAPI(pinCodes) {
     if (pinApiRun || pinNormalRunning || pinApiNeedsRefresh || !pinCodes.length) return;
     const mainForm = document.getElementById('pin-form');
     const run = {
+        diagnostics: {
+            startedAt: performance.now(), finishedAt: null, state: 'выполняется', stage: 'форма страницы',
+            requests: 0, retries: 0, omitted: 0, events: []
+        },
         path: location.pathname, total: pinCodes.length, completed: 0, skipped: 0, unconfirmedSkipped: 0, index: 0,
         stopping: false, cancelled: false, submitted: false, didActivate: false, activating: false,
         controller: null, retryWait: null, dialog: null, requestDelay: 0, lastRequestFinishedAt: null,
@@ -742,14 +844,18 @@ async function processPinCodesAPI(pinCodes) {
     try {
         run.dialog = createPinAPIProgress(run);
         if (document.querySelector('.ovl #pin-items, .ovl-wrap #pin-items')) {
-            throw new Error('Сначала закройте окно обычной активации ПИН-кода.');
+            throw new PinAPIFormError('Сначала закройте окно обычной активации ПИН-кода.');
         }
-        if (!mainForm?.querySelector('input[name="pin"]')) throw new Error('Форма ПИН-кода не найдена. Проверьте вход в аккаунт.');
+        if (!mainForm?.querySelector('input[name="pin"]')) throw new PinAPIFormError('Форма ПИН-кода не найдена. Проверьте вход в аккаунт.');
         let validationFields = serializePinAPIForm(mainForm);
         mainForm.inert = true;
         for (let index = 0; index < pinCodes.length; index++) {
             run.index = index;
             checkPinAPI(run);
+            if (index > 0) {
+                renderPinAPI(run, `Получаем форму для кода №${index + 1}…`);
+                validationFields = await readPinAPIValidationFields(run);
+            }
             const result = await activatePinCodeAPI(run, pinCodes[index], validationFields);
             if (!result) return;
             if (result === 'skipped' || result === 'expired') {
@@ -760,15 +866,16 @@ async function processPinCodesAPI(pinCodes) {
                 renderPinAPI(run, `Код №${index + 1} активирован.`);
             }
             if (run.stopping) break;
-            if (index + 1 < pinCodes.length) {
-                // Native activation reloads this form too; keep refreshed CSRF fields without repainting the page.
-                validationFields = await readPinAPIValidationFields(run);
-            }
         }
         if (run.stopping) message = 'Новые коды больше не отправляются.';
     } catch (error) {
+        run.diagnostics.state = 'ошибка';
+        if (error instanceof PinAPIFormError) recordPinAPIDiagnostic(run, error.message);
         message = error instanceof Error ? error.message : 'Не удалось активировать ПИН-код.';
     } finally {
+        run.diagnostics.finishedAt = performance.now();
+        if (run.stopping || run.cancelled) run.diagnostics.state = 'остановлено';
+        else if (run.diagnostics.state === 'выполняется') run.diagnostics.state = 'завершено';
         cancelPinAPIRetry(run);
         if (mainForm) mainForm.inert = wasInert;
         if (run.unconfirmedSkipped) {
