@@ -1,6 +1,7 @@
 const PIN_API_TIMEOUT = 30000;
 const PIN_EXTENSION_VERSION = globalThis.chrome?.runtime?.getManifest?.()?.version ?? 'неизвестна';
 const PIN_API_RETRY_DELAY = 3000;
+const PIN_API_ACCESS_RECHECK_DELAY = 10000;
 const PIN_API_PACE_STEP = 100;
 const PIN_API_STABLE_PIN_COUNT = 50;
 let pinApiRun = null;
@@ -553,15 +554,24 @@ async function waitPinAPIDelay(run, duration) {
 
 async function waitForPinAPIRetry(run, error) {
     checkPinAPI(run);
-    const delay = Math.max(error.retryDelay || PIN_API_RETRY_DELAY, run.requestDelay);
+    const accessRecheck = error.status === 403;
+    const minimumDelay = accessRecheck ? PIN_API_ACCESS_RECHECK_DELAY : PIN_API_RETRY_DELAY;
+    const delay = Math.max(error.retryDelay, run.requestDelay, minimumDelay);
+    const seconds = Math.ceil(delay / 1000).toLocaleString('ru-RU');
     run.diagnostics.retries++;
     recordPinAPIDiagnostic(run, `пауза перед повтором ${delay} мс, интервал между запросами ${run.requestDelay} мс`);
-    const reason = error.status === 429 ? 'Сервер попросил снизить темп.'
-        : error.status === 503 ? 'Сервер временно занят.' : 'Сервер пока не отвечает.';
-    const continuation = error.status === 503
-        ? (error.paceIncreased ? 'Затем продолжим немного медленнее, чтобы снизить нагрузку.' : 'Затем продолжим в прежнем темпе.')
-        : 'Затем продолжим автоматически.';
-    renderPinAPI(run, `${reason} Подождём ${Math.ceil(delay / 1000).toLocaleString('ru-RU')} сек. ${continuation} Прогресс сохранён.`, false, 'waiting');
+    let message;
+    if (accessRecheck) {
+        message = `Сайт отказал в доступе. Через ${seconds} сек. один раз запросим новую форму и проверим этот же код. Оставьте вкладку открытой.`;
+    } else {
+        const reason = error.status === 429 ? 'Сервер попросил снизить темп.'
+            : error.status === 503 ? 'Сервер временно занят.' : 'Сервер пока не отвечает.';
+        const continuation = error.status === 503
+            ? (error.paceIncreased ? 'Затем продолжим немного медленнее, чтобы снизить нагрузку.' : 'Затем продолжим в прежнем темпе.')
+            : 'Затем продолжим автоматически.';
+        message = `${reason} Подождём ${seconds} сек. ${continuation} Прогресс сохранён.`;
+    }
+    renderPinAPI(run, message, false, 'waiting');
     await waitPinAPIDelay(run, delay);
     renderPinAPI(run, 'Продолжаем обработку с того же места…');
 }
@@ -656,6 +666,8 @@ async function requestPinAPI(run, path, body = null, html = false) {
                 : response.status === 403 ? 'Сайт отказал в доступе (403). Проверьте доступ к обычной активации на странице ПИН-кодов.'
                 : 'Сайт не смог обработать запрос. Попробуйте продолжить позже.');
             error.status = response.status;
+            error.canRecheckAccess = response.status === 403 && pinAPIResponseType(response) === 'HTML'
+                && !response.headers.has('WWW-Authenticate');
             if (response.status === 503) {
                 const processed = run.completed + run.skipped;
                 error.paceIncreased = run.processedAtLast503 === null || processed - run.processedAtLast503 < PIN_API_STABLE_PIN_COUNT;
@@ -770,58 +782,66 @@ function skipPinAPI(run, hadUnconfirmedActivation, result = 'skipped') {
 }
 
 async function activatePinCodeAPI(run, pinCode, validationFields) {
-    let attempt = 0;
     let originalItemsPath = null;
-    let hadUnconfirmedActivation = false;
+    let accessRechecked = false;
     while (true) {
         checkPinAPI(run);
-        if (attempt) validationFields = await readPinAPIValidationFields(run);
-        renderPinAPI(run, `Проверяем код №${run.index + 1}…`);
-        const checkBody = new URLSearchParams(validationFields);
-        checkBody.set('pin', pinCode);
-        const validation = await requestPinAPIWithRetry(run, '/pin/_validate', checkBody.toString());
-        checkPinAPI(run);
-        if (isUsedPinAPIError(validation)) return skipPinAPI(run, hadUnconfirmedActivation);
-        if (isExpiredPinAPIError(validation)) return skipPinAPI(run, hadUnconfirmedActivation, 'expired');
-        if (validation.status === 'error') {
-            throw new Error(`Код №${run.index + 1} не прошёл проверку. ${pinAPIErrorText(validation) || 'Проверьте его обычным способом.'}`);
-        }
-        if (validation.status !== 'showitems') throw new PinAPIFormError('Сайт не подтвердил проверку ПИН-кода.');
-        const itemsPath = pinItemsPath(validation);
-        if (originalItemsPath !== null && itemsPath !== originalItemsPath) {
-            throw new PinAPIFormError('Данные ПИН-кода изменились после ошибки. Активация остановлена.');
-        }
-        originalItemsPath = itemsPath;
-        const confirmationHTML = await requestPinAPIWithRetry(run, itemsPath, null, true);
-        checkPinAPI(run);
-        const confirmation = parsePinAPIForm(confirmationHTML, 'pin-items');
-        const activationFields = serializePinAPIForm(confirmation, true);
-        if (!activationFields.size || activationFields.getAll('pin').some(value => value !== String(validation.pin))) {
-            throw new PinAPIFormError('Данные формы не соответствуют проверенному ПИН-коду.');
-        }
-        renderPinAPI(run, `Активируем код №${run.index + 1}…`);
-        let activation;
+        const hadUnconfirmedActivation = run.submitted;
         try {
-            activation = await requestPinAPI(run, '/pin/_activate', activationFields.toString());
+            if (validationFields === null) {
+                renderPinAPI(run, `Получаем форму для кода №${run.index + 1}…`);
+                validationFields = await readPinAPIValidationFields(run);
+            }
+            renderPinAPI(run, `Проверяем код №${run.index + 1}…`);
+            const checkBody = new URLSearchParams(validationFields);
+            checkBody.set('pin', pinCode);
+            const validation = await requestPinAPIWithRetry(run, '/pin/_validate', checkBody.toString());
+            checkPinAPI(run);
+            if (isUsedPinAPIError(validation)) return skipPinAPI(run, hadUnconfirmedActivation);
+            if (isExpiredPinAPIError(validation)) return skipPinAPI(run, hadUnconfirmedActivation, 'expired');
+            if (validation.status === 'error') {
+                throw new Error(`Код №${run.index + 1} не прошёл проверку. ${pinAPIErrorText(validation) || 'Проверьте его обычным способом.'}`);
+            }
+            if (validation.status !== 'showitems') throw new PinAPIFormError('Сайт не подтвердил проверку ПИН-кода.');
+            const itemsPath = pinItemsPath(validation);
+            if (originalItemsPath !== null && itemsPath !== originalItemsPath) {
+                throw new PinAPIFormError('Данные ПИН-кода изменились после ошибки. Активация остановлена.');
+            }
+            originalItemsPath = itemsPath;
+            const confirmationHTML = await requestPinAPIWithRetry(run, itemsPath, null, true);
+            checkPinAPI(run);
+            const confirmation = parsePinAPIForm(confirmationHTML, 'pin-items');
+            const activationFields = serializePinAPIForm(confirmation, true);
+            if (!activationFields.size || activationFields.getAll('pin').some(value => value !== String(validation.pin))) {
+                throw new PinAPIFormError('Данные формы не соответствуют проверенному ПИН-коду.');
+            }
+            renderPinAPI(run, `Активируем код №${run.index + 1}…`);
+            const activation = await requestPinAPI(run, '/pin/_activate', activationFields.toString());
+            if (run.cancelled) return null;
+            if (isUsedPinAPIError(activation)) return skipPinAPI(run, hadUnconfirmedActivation);
+            if (isExpiredPinAPIError(activation)) return skipPinAPI(run, hadUnconfirmedActivation, 'expired');
+            if (activation.status === 'error') {
+                // A later rejection cannot resolve an earlier ambiguous activation.
+                run.submitted = hadUnconfirmedActivation;
+                throw new Error(`Сайт отклонил активацию кода №${run.index + 1}. ${pinAPIErrorText(activation) || 'Проверьте его обычным способом.'}`);
+            }
+            // Match the site's PIN client: any valid object without status === 'error'
+            // completes activation. Its success handler does not require a named status.
+            run.submitted = false;
+            return 'activated';
         } catch (error) {
-            hadUnconfirmedActivation = true;
-            if (!isRetryablePinAPIError(error)) throw error;
-            attempt++;
+            if (error.canRecheckAccess) {
+                if (accessRechecked) {
+                    throw new PinAPIFormError('Сайт повторно отказал в доступе (403) для этого кода. Обработка остановлена.');
+                }
+                accessRechecked = true;
+            } else if (!isRetryablePinAPIError(error)) {
+                throw error;
+            }
+            // Discard both forms. Only a fresh validation of this PIN can authorize another activation.
+            validationFields = null;
             await waitForPinAPIRetry(run, error);
-            continue;
         }
-        if (run.cancelled) return null;
-        if (isUsedPinAPIError(activation)) return skipPinAPI(run, hadUnconfirmedActivation);
-        if (isExpiredPinAPIError(activation)) return skipPinAPI(run, hadUnconfirmedActivation, 'expired');
-        if (activation.status === 'error') {
-            // A later rejection cannot resolve an earlier ambiguous activation.
-            run.submitted = hadUnconfirmedActivation;
-            throw new Error(`Сайт отклонил активацию кода №${run.index + 1}. ${pinAPIErrorText(activation) || 'Проверьте его обычным способом.'}`);
-        }
-        // Match the site's PIN client: any valid object without status === 'error'
-        // completes activation. Its success handler does not require a named status.
-        run.submitted = false;
-        return 'activated';
     }
 }
 
@@ -847,16 +867,12 @@ async function processPinCodesAPI(pinCodes) {
             throw new PinAPIFormError('Сначала закройте окно обычной активации ПИН-кода.');
         }
         if (!mainForm?.querySelector('input[name="pin"]')) throw new PinAPIFormError('Форма ПИН-кода не найдена. Проверьте вход в аккаунт.');
-        let validationFields = serializePinAPIForm(mainForm);
+        const initialFields = serializePinAPIForm(mainForm);
         mainForm.inert = true;
         for (let index = 0; index < pinCodes.length; index++) {
             run.index = index;
             checkPinAPI(run);
-            if (index > 0) {
-                renderPinAPI(run, `Получаем форму для кода №${index + 1}…`);
-                validationFields = await readPinAPIValidationFields(run);
-            }
-            const result = await activatePinCodeAPI(run, pinCodes[index], validationFields);
+            const result = await activatePinCodeAPI(run, pinCodes[index], index === 0 ? initialFields : null);
             if (!result) return;
             if (result === 'skipped' || result === 'expired') {
                 run.skipped++;
